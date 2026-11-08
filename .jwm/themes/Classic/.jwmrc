@@ -4,6 +4,12 @@
     <!-- ========================= -->
     <!--          STARTUP          -->
     <!-- ========================= -->
+ 	<StartupCommand>nm-applet</StartupCommand>
+    <StartupCommand>xset s off -dpms s noblank</StartupCommand>
+    <StartupCommand>numlockx on</StartupCommand>
+    <StartupCommand>lxqt-policykit-agent &amp;</StartupCommand>
+
+
 
      <Desktops> <Background type="solid">#007c7f</Background></Desktops>
 

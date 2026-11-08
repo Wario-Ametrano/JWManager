@@ -27,7 +27,7 @@ import time
 import traceback
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 import xml.etree.ElementTree as ET
 
 APP_NAME = "JWManager"      # window title and WM class
@@ -964,6 +964,307 @@ def rewrite_icons(data, name):
     return data[:pos] + insert + data[pos:]
 
 
+# ------------------------------------------------------------ the menu file as an editable tree
+# jwm_menu is read into a tree of nodes that remember the exact text they came from. Whatever
+# is not edited is written back byte for byte (comments, odd indentation, a raw '&' that JWM
+# accepts); only the changed parts are generated again.
+_MTAG = re.compile(
+    r"<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|<!(?!--)[^>]*>"
+    r"|<(?P<end>/)?(?P<name>[A-Za-z_][\w.:\-]*)"
+    r"(?P<attrs>(?:[^>\"']|\"[^\"]*\"|'[^']*')*?)(?P<selfc>/)?>", re.S)
+_MATTR = re.compile(r"([\w.:\-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+_ENTITY = re.compile(r"&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-fA-F]+);")
+_ENTITY_CHARS = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
+
+
+def _unescape(text):
+    def one(m):
+        name = m.group(1)
+        if name in _ENTITY_CHARS:
+            return _ENTITY_CHARS[name]
+        try:
+            return chr(int(name[2:], 16) if name[1] in "xX" else int(name[1:]))
+        except ValueError:
+            return m.group(0)
+    return _ENTITY.sub(one, text)
+
+
+def _esc_attr(value):
+    """Attribute value for the file. '&' is kept as typed (the existing entries use a raw '&'
+    and JWM reads them fine); '<', '>' and '"' need entities."""
+    return value.replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _esc_text(value):
+    return value.replace("<", "&lt;").replace(">", "&gt;")
+
+
+class MNode:
+    """One element of the menu file."""
+
+    def __init__(self, tag, attrs=None, text=""):
+        self.tag = tag
+        self.attrs = dict(attrs or {})
+        self.text = text                # command of a <Program>
+        self.children = []
+        self.parent = None
+        self.open = False               # expanded in the tree
+        self.pre = None                 # text before the element (whitespace, comments)
+        self.post = None                # text between the last child and the closing tag
+        self.raw = None                 # original text of the whole element
+        self.open_raw = None            # original opening tag
+        self.close_raw = None           # original closing tag
+        self.text_raw = None            # original text inside a <Program>
+        self.self_closing = False
+        self.touched = True             # False: written back unchanged
+        self.attrs_dirty = False
+        self.text_dirty = False
+        self.start = self.open_end = self.end = 0
+
+    kind = property(lambda self: {"Menu": "menu", "Program": "app", "Separator": "sep"}
+                    .get(self.tag, "other"))
+    label = property(lambda self: self.attrs.get("label", ""))
+    icon = property(lambda self: self.attrs.get("icon", ""))
+
+    def is_exit(self):
+        return self.tag == "Exit" or (self.tag == "Menu" and self.label.strip().lower() == "exit")
+
+
+class MenuModel:
+    """The menu file: parse, edit, write."""
+
+    def __init__(self):
+        self.path = None
+        self.text = ""
+        self.root = None
+        self.dirty = False              # edited and not yet written
+        self.rev = 0                    # grows with every change: the preview watches it
+        self.indent = "\t"
+
+    # ---- reading
+    def load(self, path):
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            self.load_text(f.read(), path)
+
+    def load_text(self, text, path=None):
+        self.path, self.text = path, text
+        stack, root = [], None
+        for m in _MTAG.finditer(text):
+            name = m.group("name")
+            if name is None:
+                continue                                    # comment, declaration
+            if m.group("end"):                              # closing tag
+                if not stack or stack[-1].tag != name:
+                    continue                                # stray closing tag: ignore
+                node = stack.pop()
+                last = node.children[-1].end if node.children else node.open_end
+                node.post = text[last:m.start()] if node.children else None
+                if not node.children:
+                    node.text_raw = text[node.open_end:m.start()]
+                    node.text = _unescape(node.text_raw)
+                node.close_raw = m.group(0)
+                node.end = m.end()
+                node.raw = text[node.start:node.end]
+                node.touched = False
+                continue
+            node = MNode(name)
+            node.start, node.open_end, node.open_raw = m.start(), m.end(), m.group(0)
+            node.attrs = {a.group(1): _unescape(a.group(2) if a.group(2) is not None
+                                                else a.group(3))
+                          for a in _MATTR.finditer(m.group("attrs") or "")}
+            node.self_closing = bool(m.group("selfc"))
+            if stack:
+                parent = stack[-1]
+                node.parent = parent
+                last = parent.children[-1].end if parent.children else parent.open_end
+                node.pre = text[last:m.start()]
+                parent.children.append(node)
+            elif root is None:
+                root = node
+            if node.self_closing:
+                node.end = m.end()
+                node.raw = m.group(0)
+                node.touched = False
+            else:
+                stack.append(node)
+        if root is None or root.raw is None:
+            raise ValueError("no menu found in the file")
+        self.root = root
+        self.dirty = False
+        tabs = len(re.findall(r"^\t", text, re.M))
+        spaces = len(re.findall(r"^ {2,}", text, re.M))
+        self.indent = "\t" if tabs >= spaces else "    "
+        self.rev += 1
+
+    # ---- structure
+    def top(self):
+        return self.root.children if self.root is not None else []
+
+    def tail_start(self):
+        """Index in the top level where the fixed tail begins: [Separator] + Exit."""
+        kids = self.top()
+        for i in range(len(kids) - 1, -1, -1):
+            if kids[i].is_exit():
+                return i - 1 if i > 0 and kids[i - 1].kind == "sep" else i
+        return len(kids)
+
+    def editable(self):
+        return self.top()[:self.tail_start()]
+
+    def tail(self):
+        return self.top()[self.tail_start():]
+
+    def entries(self):
+        """Top-level entries as the preview menu draws them."""
+        out = []
+        for n in self.top():
+            if n.kind == "sep":
+                out.append({"type": "separator", "label": "", "icon": ""})
+            else:
+                out.append({"type": "menu" if n.kind == "menu" else "item",
+                            "label": n.label or (n.tag if n.kind == "other" else ""),
+                            "icon": n.icon})
+        return out
+
+    @staticmethod
+    def locked(node):
+        """The Exit menu (and what is inside it) can be neither edited nor deleted."""
+        while node is not None:
+            if node.is_exit() and node.parent is not None and node.parent.parent is None:
+                return True
+            node = node.parent
+        return False
+
+    def path_of(self, node):
+        """Position of a node as a tuple of child indexes (survives a reload)."""
+        path = []
+        while node is not None and node.parent is not None:
+            path.append(node.parent.children.index(node))
+            node = node.parent
+        return tuple(reversed(path)) if node is self.root else None
+
+    def node_at(self, path):
+        node = self.root
+        for i in path or ():
+            if node is None or i >= len(node.children):
+                return None
+            node = node.children[i]
+        return node if node is not self.root else None
+
+    # ---- editing
+    def _touch(self, node):
+        while node is not None:
+            node.touched = True
+            node = node.parent
+        self.dirty = True
+        self.rev += 1
+
+    def changed(self, node):
+        """Call after the attributes or the command of a node were changed."""
+        node.attrs_dirty = node.text_dirty = True
+        self._touch(node)
+
+    @staticmethod
+    def new_node(kind):
+        node = MNode("Menu" if kind == "menu" else "Program", {"icon": "", "label": ""})
+        node.open = kind == "menu"
+        node.attrs_dirty = node.text_dirty = True
+        return node
+
+    def insert_position(self, selected):
+        """(parent, index) for a new entry, from the selected row of the tree:
+        - an open menu: inside it, as its first entry (directly under it);
+        - a closed menu or a program: right after it, in the same menu;
+        - nothing selected: at the end of the top level, before the fixed Exit."""
+        if selected is None or selected.parent is None or self.locked(selected):
+            return self.root, self.tail_start()
+        if selected.kind == "menu" and selected.open:
+            return selected, 0
+        parent = selected.parent
+        return parent, parent.children.index(selected) + 1
+
+    def insert(self, parent, index, node):
+        node.parent = parent
+        node.pre = None
+        if parent.self_closing:                   # <Menu .../> becomes <Menu ...>...</Menu>
+            parent.attrs_dirty = True
+            parent.self_closing = False
+        parent.children.insert(index, node)
+        self._touch(parent)
+
+    def delete(self, node):
+        parent = node.parent
+        if parent is None or self.locked(node):
+            return False
+        i = parent.children.index(node)
+        if node.pre and "<!--" in node.pre:       # a comment in front of it stays in the file
+            keep = node.pre.rstrip()
+            if i + 1 < len(parent.children):
+                nxt = parent.children[i + 1]
+                nxt.pre = keep + (nxt.pre or "")
+                nxt.touched = True
+            else:
+                parent.post = keep + (parent.post or "")
+        parent.children.pop(i)
+        node.parent = None
+        self._touch(parent)
+        return True
+
+    # ---- writing
+    @staticmethod
+    def _open_tag(n, selfclose):
+        attrs = "".join(' %s="%s"' % (k, _esc_attr(v)) for k, v in n.attrs.items()
+                        if not (k == "icon" and not v))
+        return "<%s%s%s>" % (n.tag, attrs, "/" if selfclose else "")
+
+    def _render(self, n, depth):
+        if not n.touched and n.raw is not None:
+            return (n.pre or "") + n.raw                     # untouched: exactly as it was
+        pre = n.pre if n.pre is not None else "\n" + self.indent * depth
+        reuse = n.open_raw is not None and not n.attrs_dirty and not n.self_closing
+        if n.kind == "menu" or n.children:
+            tag = n.open_raw if reuse else self._open_tag(n, False)
+            inner = "".join(self._render(c, depth + 1) for c in n.children)
+            post = n.post if n.post is not None else (
+                "\n" + self.indent * depth if n.children else "")
+            return pre + tag + inner + post + (n.close_raw or "</%s>" % n.tag)
+        if n.kind == "app":
+            tag = n.open_raw if reuse else self._open_tag(n, False)
+            text = n.text_raw if (n.text_raw is not None and not n.text_dirty) \
+                else _esc_text(n.text)
+            return pre + tag + text + (n.close_raw or "</%s>" % n.tag)
+        keep = n.open_raw is not None and not n.attrs_dirty   # separator, restart, ...
+        return pre + (n.open_raw if keep else self._open_tag(n, True))
+
+    def render(self):
+        """Text of the whole file, with the changes."""
+        root = self.root
+        body = "".join(self._render(c, 1) for c in root.children)
+        post = root.post if root.post is not None else "\n"
+        return (self.text[:root.open_end] + body + post + root.close_raw
+                + self.text[root.end:])
+
+    def mark_saved(self, text):
+        """After writing the file: read it again so that every node remembers its new text."""
+        state = self._open_state(self.root)
+        self.load_text(text, self.path)
+        self._restore_open(self.root, state)
+
+    def _open_state(self, node, path=()):
+        out = set()
+        for i, ch in enumerate(node.children if node is not None else []):
+            if ch.kind == "menu" and ch.open:
+                out.add(path + (i,))
+            out |= self._open_state(ch, path + (i,))
+        return out
+
+    def _restore_open(self, node, state, path=()):
+        for i, ch in enumerate(node.children if node is not None else []):
+            if (path + (i,)) in state:
+                ch.open = True
+            self._restore_open(ch, state, path + (i,))
+
+
 # -------------------------------------------------------------------- custom widgets
 # The app draws its own buttons, radio buttons, fields and sliders so that they look like the
 # JWM panel of the applied theme: only two states (normal and pressed), no hover effect, and the
@@ -1268,6 +1569,310 @@ class ColorPicker(tk.Frame):
 
 
 # -------------------------------------------------------------------- GUI
+class MenuTree(tk.Canvas):
+    """The menu file as a tree: menus (with an arrow) open and close, programs are leaves, and
+    the Exit menu stays pinned at the bottom. A row can turn into a small form (Icon / Name /
+    Exec) with the entries inside the row, as in the mockups."""
+    ROW_H, INDENT, ICON_MENU, ICON_APP = 21, 16, 17, 14
+
+    def __init__(self, master, app):
+        super().__init__(master, width=10, height=10, bd=0, highlightthickness=0)
+        self.app = app
+        self.selected = None
+        self._first_row = 0                           # first visible row
+        self.form = None                       # the row being edited, if any
+        self._rows = []
+        self._small = tkfont.Font(family="Sans", size=-11)
+        app._custom.append(self)
+        self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<Button-1>", self._click)
+        self.bind("<Double-Button-1>", self._double)
+        self.bind("<MouseWheel>", lambda e: self._wheel(-3 if e.delta > 0 else 3))
+        self.bind("<Button-4>", lambda e: self._wheel(-3))
+        self.bind("<Button-5>", lambda e: self._wheel(3))
+        for seq, step in (("<Up>", -1), ("<Down>", 1)):
+            self.bind(seq, lambda e, s=step: self._move(s))
+        self.bind("<Left>", lambda e: self._fold(False))
+        self.bind("<Right>", lambda e: self._fold(True))
+        self.bind("<Return>", lambda e: self._toggle_selected())
+        self.bind("<F2>", lambda e: self.app.menu_edit())
+        self.bind("<Delete>", lambda e: self.app.menu_delete())
+
+    # ---- geometry
+    def _tail_h(self):
+        tail = self.app.menu_model.tail() if self.app.menu_model.root is not None else []
+        return (7 if any(n.kind == "sep" for n in tail) else 0) + (self.ROW_H + 2 if tail else 0)
+
+    def _visible(self):
+        return max(1, (self.winfo_height() - self._tail_h()) // self.ROW_H)
+
+    def _build_rows(self):
+        rows = []
+
+        def walk(nodes, depth):
+            for n in nodes:
+                rows.append((n, depth))
+                if n.kind == "menu" and n.open:
+                    walk(n.children, depth + 1)
+        if self.app.menu_model.root is not None:
+            walk(self.app.menu_model.editable(), 0)
+        self._rows = rows
+        self._first_row = max(0, min(self._first_row, len(rows) - self._visible()))
+
+    def _index(self, node):
+        for i, (n, _d) in enumerate(self._rows):
+            if n is node:
+                return i
+        return -1
+
+    # ---- selection and folding
+    def select(self, node):
+        self.selected = node
+        self._build_rows()
+        self.see(node)
+        self.redraw()
+
+    def see(self, node):
+        i = self._index(node)
+        if i < 0:
+            return
+        if i < self._first_row:
+            self._first_row = i
+        elif i >= self._first_row + self._visible():
+            self._first_row = i - self._visible() + 1
+
+    def _wheel(self, rows):
+        self._build_rows()
+        self._first_row = max(0, min(self._first_row + rows, len(self._rows) - self._visible()))
+        self.redraw()
+
+    def _move(self, step):
+        if self.form:
+            return
+        self._build_rows()
+        i = self._index(self.selected)
+        j = max(0, min(len(self._rows) - 1, (i + step) if i >= 0 else 0))
+        if self._rows:
+            self.select(self._rows[j][0])
+
+    def _fold(self, opening):
+        node = self.selected
+        if self.form or node is None:
+            return
+        if node.kind == "menu" and node.open != opening:
+            node.open = opening
+            self.select(node)
+        elif not opening and node.parent is not None and node.parent.parent is not None:
+            self.select(node.parent)
+
+    def _toggle_selected(self):
+        node = self.selected
+        if node is not None and node.kind == "menu" and not self.form:
+            node.open = not node.open
+            self.select(node)
+
+    def _click(self, event):
+        self.focus_set()
+        model = self.app.menu_model
+        if model.root is None:
+            self.app._browse_menu_file()                 # no menu file yet: choose one
+            return
+        if self.form and not self.commit():
+            return
+        self._build_rows()
+        if event.y >= self.winfo_height() - self._tail_h():
+            return                                       # the fixed Exit cannot be selected
+        i = self._first_row + event.y // self.ROW_H
+        if i >= len(self._rows):
+            self.select(None)
+            return
+        node, depth = self._rows[i]
+        x0 = 6 + depth * self.INDENT
+        if node.kind == "menu" and x0 - 3 <= event.x <= x0 + 11:
+            node.open = not node.open                    # click on the arrow
+        self.select(node)
+
+    def _double(self, event):
+        node = self.selected
+        if node is None or self.form:
+            return
+        if node.kind == "menu":
+            self._toggle_selected()
+        else:
+            self.app.menu_edit()
+
+    # ---- the form inside a row
+    def begin_form(self, node, new=False):
+        self.end_form(destroy_only=True)
+        keys = [("Icon", "icon"), ("Name", "label")] + ([("Exec", "text")] if node.kind == "app"
+                                                          else [])
+        self.form = {"node": node, "new": new, "entries": {}, "keys": keys,
+                     "snap": (dict(node.attrs), node.text)}
+        for _title, key in keys:
+            e = tk.Entry(self, width=1, relief="flat", bd=0, font=self._small,
+                         highlightthickness=1)
+            e.insert(0, node.text if key == "text" else node.attrs.get(key, ""))
+            e.bind("<Return>", lambda ev: self.commit())
+            e.bind("<Escape>", lambda ev: self.cancel())
+            e.bind("<KeyRelease>", lambda ev: self._live())
+            self.form["entries"][key] = e
+        self.app.menu_edit_btn.set_selected(True)
+        self.select(node)
+        self._style_entries()
+        self.form["entries"]["label"].focus_set()
+
+    def _style_entries(self):
+        p = self.app.pal
+        for e in (self.form or {}).get("entries", {}).values():
+            e.configure(bg=p["bg"], fg=p["fg"], insertbackground=p["fg"],
+                        selectbackground=p["sel_bg"], selectforeground=p["sel_fg"],
+                        highlightbackground=p["sel_bg"], highlightcolor=p["sel_fg"])
+
+    def _live(self):
+        """Every key press updates the node, so the preview menu follows while you type."""
+        f = self.form
+        if not f:
+            return
+        node = f["node"]
+        for key, e in f["entries"].items():
+            if key == "text":
+                node.text = e.get()
+            else:
+                node.attrs[key] = e.get()
+        self.app.menu_model.changed(node)
+        self.app._menu_edited(live=True)
+
+    def commit(self):
+        f = self.form
+        if not f:
+            return True
+        self._live()
+        node = f["node"]
+        for key in ("icon", "label"):
+            node.attrs[key] = node.attrs.get(key, "").strip()
+        node.text = node.text.strip()
+        if not node.attrs["label"]:                       # a name is required
+            self.app.set_status("The entry needs a name")
+            return False
+        if node.kind == "app" and not node.text:
+            self.app.set_status("The program needs a command to run (Exec)")
+            return False
+        self.app.menu_model.changed(node)
+        self.end_form()
+        self.app._menu_edited()
+        return True
+
+    def cancel(self):
+        f = self.form
+        if not f:
+            return
+        node = f["node"]
+        if f["new"]:
+            self.app.menu_model.delete(node)              # a new entry that was never completed
+            self.selected = None
+        else:
+            node.attrs, node.text = dict(f["snap"][0]), f["snap"][1]
+            self.app.menu_model.changed(node)
+        self.end_form()
+        self.app._menu_edited()
+
+    def end_form(self, destroy_only=False):
+        f, self.form = self.form, None
+        if f:
+            for e in f["entries"].values():
+                e.destroy()
+        self.app.menu_edit_btn.set_selected(False)
+        if not destroy_only:
+            self._build_rows()
+            self.redraw()
+
+    # ---- drawing
+    def restyle(self):
+        self._style_entries()
+        self.redraw()
+
+    def redraw(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 20 or h < 20:
+            return
+        app, p = self.app, self.app.pal
+        model = app.menu_model
+        app._sync_icon_paths()
+        self.configure(bg=p["bg"])
+        self.delete("all")
+        if model.root is None:
+            self.create_text(w // 2, h // 2, text="Menu file not found.\\nClick here to choose it.",
+                             fill=p["muted"], justify="center", font=app.ui_font)
+            return
+        self._build_rows()
+        family = "Sans"
+        f_menu, f_app = (family, -13), (family, -12)
+        visible = self._visible()
+        for slot, (node, depth) in enumerate(self._rows[self._first_row:self._first_row + visible]):
+            y = slot * self.ROW_H
+            cy = y + self.ROW_H / 2
+            x0 = 6 + depth * self.INDENT
+            sel = node is self.selected
+            if sel:
+                self.create_rectangle(0, y, w, y + self.ROW_H, fill=p["sel_bg"], outline="")
+            fg = p["sel_fg"] if sel else p["fg"]
+            if node.kind == "sep":
+                self.create_line(x0 + 12, cy, w - 8, cy, fill=p["edge"])
+                continue
+            if node.kind == "menu":                       # arrow: right = closed, down = open
+                if node.open:
+                    self.create_polygon(x0, cy - 2, x0 + 8, cy - 2, x0 + 4, cy + 3, fill=fg, outline="")
+                else:
+                    self.create_polygon(x0 + 1, cy - 4, x0 + 1, cy + 4, x0 + 6, cy, fill=fg, outline="")
+            size = self.ICON_MENU if node.kind == "menu" else self.ICON_APP
+            if node.icon:
+                photo = app._icon_photo(node.icon, size)
+                if photo:
+                    self.create_image(x0 + 12, cy, anchor="w", image=photo)
+            tx = x0 + 12 + self.ICON_MENU + 4
+            if self.form and self.form["node"] is node:
+                self._draw_form(node, x0, y, tx, w, fg)
+            else:
+                self.create_text(tx, cy, text=node.label or "(no name)", anchor="w", fill=fg,
+                                 font=f_menu if node.kind == "menu" else f_app)
+        # fixed tail: separator and Exit
+        tail = model.tail()
+        if tail:
+            y = h - self._tail_h()
+            if any(n.kind == "sep" for n in tail):
+                light, dark = app._edges(p["bg"])
+                self.create_line(6, y + 3, w - 6, y + 3, fill=dark)
+                self.create_line(6, y + 4, w - 6, y + 4, fill=light)
+                y += 7
+            for n in tail:
+                if n.kind != "sep":
+                    self.create_text(22, y + self.ROW_H / 2 + 1, text=n.label, anchor="w",
+                                     fill=p["fg"], font=f_app)
+
+    def _draw_form(self, node, x0, y, tx, w, fg):
+        """Icon / Name / Exec entries inside the selected row."""
+        f = self.form
+        x = x0 + 12
+        keys = f["keys"]
+        titles = sum(self._small.measure(t) + 6 for t, _k in keys)
+        free = max(60, w - x - 6 - titles - 4 * len(keys))
+        widths = {"icon": min(44, free // 3)}
+        rest = free - widths["icon"]
+        if len(keys) == 3:
+            widths["label"] = int(rest * 0.4)
+            widths["text"] = rest - widths["label"]
+        else:
+            widths["label"] = rest
+        cy = y + self.ROW_H / 2
+        for title, key in keys:
+            self.create_text(x, cy, text=title, anchor="w", fill=self.app.pal["sel_fg"],
+                             font=self._small)
+            x += self._small.measure(title) + 3
+            self.create_window(x, y + 2, anchor="nw", window=f["entries"][key],
+                               width=widths[key], height=self.ROW_H - 4)
+            x += widths[key] + 4
+
+
 class App(tk.Tk):
     PANEL_W = 239            # width of the left column (all its elements are as wide as this)
 
@@ -1285,6 +1890,7 @@ class App(tk.Tk):
         self._fam_cache, self._font_memo = None, {}
         self._font_cache, self._font_objs, self._img_cache = {}, {}, {}
         self._icon_paths_now = []
+        self.menu_model = MenuModel()
         self._menu_sig, self._menu_cache, self._icon_note = None, [], None
         self._icons_sig = ()
         self._hint_sig = "none"
@@ -1413,38 +2019,25 @@ class App(tk.Tk):
 
     def _build_menu_panel(self, left):
         panel = self.menu_panel = self._frame(left)
-        self.menu_path = tk.StringVar(value="")
-        row = self._frame(panel)
-        row.pack(fill="x")
-        title = self._label(row, text="Menu file:", cursor="hand2")
-        title.pack(side="left")
-        title.bind("<Button-1>", lambda e: self._browse_menu_file())      # click: browse
-        field = Bevel(panel, self, height=28)
-        field.pack(fill="x", pady=(6, 0))
-        self.menu_entry = tk.Entry(field.inner, textvariable=self.menu_path, relief="flat", bd=0,
-                                   highlightthickness=0, font=self.ui_font)
-        self.menu_entry.pack(fill="both", expand=True, padx=6)
-        self.menu_entry.bind("<Return>", lambda e: self._set_menu_file(self.menu_path.get()))
-        self._entries.append(self.menu_entry)
-        self.menu_info = self._label(panel, text="", justify="left", wraplength=self.PANEL_W)
-        self.menu_info.pack(fill="x", pady=(12, 0))
-
-    def _refresh_menu_panel(self):
-        path = self._menu_file()
-        entries = self._menu_entries_now()
-        self.menu_path.set(path or "")
-        self.menu_entry.xview_moveto(0)
-        tools = svg_tools()
-        svg = ("svg icons are drawn with: %s" % tools[0]) if tools else \
-            "svg icons: no renderer installed (sudo apt install librsvg2-bin)"
-        if path:
-            self.menu_info.configure(text="%d entries in the preview menu.\n\nEdit the file and come "
-                                          "back here: the preview follows.\n\n%s" % (len(entries), svg))
-        else:
-            self.menu_info.configure(text="Not found.\n\nType the path of your menu file and press "
-                                          "Enter, or click \"Menu file:\" to browse. It is searched "
-                                          "in ~/.jwm/jwm_menu, ~/.jwm_menu and in the files your "
-                                          "~/.jwmrc includes.")
+        bottom = self._frame(panel)
+        bottom.pack(side="bottom", fill="x", pady=(14, 0))
+        for r, (first, second) in enumerate((
+                (("Add Menu", lambda: self.menu_add("menu")), ("Add App", lambda: self.menu_add("app"))),
+                (("Edit", self.menu_edit), ("Delete", self.menu_delete)))):
+            row = self._frame(bottom)
+            row.pack(fill="x", pady=(0 if r == 0 else 5, 0))
+            for c, (text, cmd) in enumerate((first, second)):
+                row.grid_columnconfigure(c, weight=1, uniform="half")
+                btn = ThemeButton(row, self, text, cmd)
+                btn.grid(row=0, column=c, sticky="ew", padx=(0, 2) if c == 0 else (2, 0))
+                if text == "Edit":
+                    self.menu_edit_btn = btn            # stays pressed while a row is being edited
+        ThemeButton(bottom, self, "Apply", self.menu_apply).pack(fill="x", pady=(5, 0))
+        ThemeButton(bottom, self, "Reset default", self.menu_reset).pack(fill="x", pady=(5, 0))
+        box = Bevel(panel, self)
+        box.pack(fill="both", expand=True)
+        self.menu_tree = MenuTree(box.inner, self)
+        self.menu_tree.pack(fill="both", expand=True)
 
     def _browse_menu_file(self):
         start = os.path.dirname(self._menu_file() or "") or (JWM_DIR if os.path.isdir(JWM_DIR)
@@ -1454,11 +2047,10 @@ class App(tk.Tk):
             self._set_menu_file(chosen)
 
     def _set_menu_file(self, path):
-        """Choose the file the preview menu is read from (empty = find it automatically)."""
+        """Choose the file the menu is read from (empty = find it automatically)."""
         path = os.path.expanduser((path or "").strip())
         if path and not os.path.isfile(path):
             self.set_status("File not found: %s" % path)
-            self._refresh_menu_panel()
             return
         self._menu_override = path or None
         cache = _load_cache()
@@ -1468,9 +2060,203 @@ class App(tk.Tk):
             cache.pop("menu_file", None)
         _save_cache(cache)
         self._menu_sig = None
+        self.menu_model.root = None
         self._hint_sig = "none"
-        self._refresh_menu_panel()
+        self._menu_sync()
+        self.menu_tree.selected = None
+        self.menu_tree.redraw()
         self.draw(force=True)
+
+    # -- the menu editor: the tree and the preview menu share one model of the file
+    def _sync_icon_paths(self):
+        if self.theme:
+            self._icon_paths_now = self._effective_icon_paths(self.theme)
+
+    def _menu_sync(self):
+        """Keep the model equal to the file: read it again when it changed on disk (unless there
+        are edits that were not applied yet)."""
+        model = self.menu_model
+        sig = self._menu_signature()
+        if sig == self._menu_sig and (model.root is not None or sig[0] is None):
+            return
+        if sig[0] is None:
+            model.root, self._menu_sig = None, sig
+            return
+        if model.dirty and model.root is not None and model.path == sig[0]:
+            self._menu_sig = sig
+            self.set_status("jwm_menu changed on disk. Apply overwrites it, Reset default "
+                            "reads it again.", clear_after=12000)
+            return
+        selected = model.path_of(self.menu_tree.selected) if self.menu_tree.selected else None
+        try:
+            model.load(sig[0])
+        except Exception as exc:
+            model.root, self._menu_sig = None, sig
+            self.set_status("Cannot read the menu file: %s" % exc, clear_after=12000)
+            return
+        self._menu_sig = sig
+        self.menu_tree.selected = model.node_at(selected) if selected else None
+        self.menu_tree.redraw()
+
+    def _menu_edited(self, live=False):
+        """The model changed: the preview menu and the tree follow at once."""
+        self.schedule_draw()
+        if not live:
+            self.menu_tree.redraw()
+        if self.menu_model.dirty:
+            self.set_status("Menu changed - press Apply to write it to the file", clear_after=7000)
+
+    def _menu_ready(self):
+        self._menu_sync()
+        if self.menu_model.root is None:
+            self.set_status("Menu file not found: click the list to choose it")
+            return False
+        return True
+
+    def menu_add(self, kind):
+        """Add a menu or a program under the selected entry (see MenuModel.insert_position)."""
+        if not self._menu_ready():
+            return
+        tree, model = self.menu_tree, self.menu_model
+        if tree.form and not tree.commit():
+            return
+        node = model.new_node(kind)
+        parent, index = model.insert_position(tree.selected)
+        model.insert(parent, index, node)
+        walk = parent                                   # open the menus on the way to it
+        while walk is not None and walk is not model.root:
+            walk.open = True
+            walk = walk.parent
+        tree.begin_form(node, new=True)
+        self._menu_edited()
+
+    def menu_edit(self):
+        tree, model = self.menu_tree, self.menu_model
+        if tree.form:
+            tree.commit()                               # pressing Edit again finishes the edit
+            return
+        node = tree.selected
+        if node is None or model.locked(node) or node.kind == "sep":
+            self.set_status("Select a menu or a program first (Exit cannot be changed)")
+            return
+        tree.begin_form(node)
+
+    def menu_delete(self):
+        tree, model = self.menu_tree, self.menu_model
+        if tree.form:                                   # Delete while editing: drop the edit
+            tree.cancel()
+            return
+        node = tree.selected
+        if node is None or model.locked(node):
+            self.set_status("Select a menu or a program first (Exit cannot be deleted)")
+            return
+        if node.kind == "menu" and node.children and not messagebox.askyesno(
+                APP_NAME, "Delete the menu \"%s\" and the %d entries inside it?"
+                % (node.label, len(node.children)), parent=self):
+            return
+        parent = node.parent
+        index = parent.children.index(node)
+        model.delete(node)
+        remaining = [n for n in parent.children if not model.locked(n)]
+        if remaining:                                   # select the entry that took its place
+            tree.selected = remaining[min(index, len(remaining) - 1)]
+        else:
+            tree.selected = parent if parent is not model.root else None
+        self._menu_edited()
+
+    def _write_menu(self, text):
+        """Write the menu file (a copy of the original is kept the first time)."""
+        path = self.menu_model.path
+        backup = path + ".jwmanager-original"
+        if not os.path.exists(backup) and os.path.isfile(path):
+            shutil.copy2(path, backup)
+        tmp = path + ".jwmanager-tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        try:
+            shutil.copymode(path, tmp)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _valid_menu_text(text):
+        fixed = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+        fixed = _ENTITY_BAD.sub("&amp;", fixed)
+        ET.fromstring(fixed)
+
+    def _restart_async(self, done):
+        """Restart JWM in a thread (the window never freezes) and show `done` or the error."""
+        self._busy = True
+        result = {}
+        worker = threading.Thread(target=lambda: result.__setitem__("r", reload_jwm()), daemon=True)
+        worker.start()
+
+        def check():
+            if worker.is_alive():
+                self.after(100, check)
+                return
+            self._busy = False
+            ok, err = result.get("r", (False, "unknown error"))
+            self.set_status(done if ok else "%s - JWM restart failed: %s" % (done, err))
+        self.after(100, check)
+
+    def menu_apply(self):
+        """Write the edited menu to the menu file and restart JWM."""
+        if self._busy or not self._menu_ready():
+            return
+        tree, model = self.menu_tree, self.menu_model
+        if tree.form and not tree.commit():
+            return
+        if not model.dirty:
+            self.set_status("The menu file is already up to date")
+            return
+        text = model.render()
+        try:
+            self._valid_menu_text(text)
+            self._write_menu(text)
+        except Exception as exc:
+            self.set_status("Menu NOT saved: %s" % exc, clear_after=15000)
+            return
+        selected = model.path_of(tree.selected) if tree.selected else None
+        model.mark_saved(text)
+        tree.selected = model.node_at(selected) if selected else None
+        self._menu_sig = self._menu_signature()
+        tree.redraw()
+        self.set_status("Menu saved to %s - restarting JWM ..." % model.path, clear_after=0)
+        self._restart_async("Menu applied: %s" % model.path)
+
+    def menu_reset(self):
+        """Back to the original menu (the copy made before JWManager first changed the file);
+        without such a copy, the edits that were not applied are discarded."""
+        if self._busy or not self._menu_ready():
+            return
+        tree, model = self.menu_tree, self.menu_model
+        if tree.form:
+            tree.cancel()
+        path = model.path
+        backup = path + ".jwmanager-original"
+        restore = os.path.isfile(backup) and open(backup, encoding="utf-8", errors="replace",
+                                                  newline="").read() != model.text
+        if restore:
+            if not messagebox.askyesno(APP_NAME, "Restore the original menu file?\n\nThis "
+                                       "overwrites %s." % path, parent=self):
+                return
+            shutil.copyfile(backup, path)
+        try:
+            model.load(path)
+        except Exception as exc:
+            self.set_status("Cannot read the menu file: %s" % exc)
+            return
+        self._menu_sig = self._menu_signature()
+        tree.selected = None
+        tree.redraw()
+        self.schedule_draw()
+        if restore:
+            self.set_status("Original menu restored - restarting JWM ...", clear_after=0)
+            self._restart_async("Original menu restored: %s" % path)
+        else:
+            self.set_status("Changes discarded: the menu is read again from the file")
 
     def _build_background_panel(self, left):
         panel = self.background_panel = self._frame(left)
@@ -1827,7 +2613,8 @@ class App(tk.Tk):
         if section == "background":
             self.load_background_controls()
         elif section == "menu":
-            self._refresh_menu_panel()
+            self._menu_sync()
+            self.menu_tree.redraw()
         self.draw()
 
     # -- Background section ------------------------------------------------------------
@@ -2345,7 +3132,8 @@ class App(tk.Tk):
         raw = self.theme
         paths = self._effective_icon_paths(raw) if raw else []
         isig = self._icons_signature(paths)
-        key = (self._theme_rev, w, h, self.section, self.icon_sel, self._menu_signature(), isig,
+        key = (self._theme_rev, w, h, self.section, self.icon_sel, self._menu_signature(),
+               self.menu_model.rev, isig,
                self._bg_state() if self.section == "background" else None)
         if key == self._drawn_key and not force:
             return
@@ -2358,6 +3146,8 @@ class App(tk.Tk):
         if not raw:
             return
         self._icon_paths_now = paths
+        if self.section == "menu":
+            self.menu_tree.redraw()               # the icons of the list follow the icon set
         if self.section == "background":
             self.draw_background_preview(w, h)
             return
@@ -2487,23 +3277,9 @@ class App(tk.Tk):
             return (None, 0, 0)
 
     def _menu_entries_now(self):
-        """Top-level entries of ~/.jwm/jwm_menu (read again only when the file changes)."""
-        sig = self._menu_signature()
-        if sig != self._menu_sig:
-            self._menu_sig = sig
-            entries = []
-            if sig[0]:
-                try:
-                    root = read_xml_fragment(sig[0])
-                    if root.tag not in ("JWM", "RootMenu"):
-                        holder = ET.Element("holder")
-                        holder.append(root)
-                        root = holder
-                    entries = _menu_entries(root)
-                except Exception:
-                    entries = []
-            self._menu_cache = entries[:MENU_LIMIT]
-        return self._menu_cache
+        """Top-level entries of the menu model (the file plus the edits not applied yet)."""
+        self._menu_sync()
+        return self.menu_model.entries() if self.menu_model.root is not None else []
 
     def _icons_signature(self, paths):
         """Modification times of the icon folders: changes when icons are added or removed."""
@@ -2535,8 +3311,9 @@ class App(tk.Tk):
         has_icons = any(e["icon"] for e in entries)
         icon, item_h, sep_h = PV_MENU_ICON, PV_MENU_ITEM_H, PV_MENU_SEP_H
         height = lambda es: 2 + sum(sep_h if e["type"] == "separator" else item_h for e in es)
-        while len(entries) > 1 and height(entries) > H - 24:     # too many entries: cut the tail
-            entries = entries[:-1]
+        keep = 2 if len(entries) >= 2 and entries[-2]["type"] == "separator" else 1
+        while len(entries) > keep + 1 and height(entries) > H - 24:   # too many: cut before the tail
+            del entries[-keep - 1]
         text_x = 1 + 3 + (icon + 3 if has_icons else 3)
         longest = max([self._ref_font.measure(e["label"]) for e in entries if e["label"]] or [40])
         arrows = any(e["type"] == "menu" for e in entries)
