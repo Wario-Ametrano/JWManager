@@ -1582,6 +1582,7 @@ class MenuTree(tk.Canvas):
         self._first_row = 0                           # first visible row
         self.form = None                       # the row being edited, if any
         self._rows = []
+        self._tail_top = 10 ** 6
         self._small = tkfont.Font(family="Sans", size=-11)
         app._custom.append(self)
         self.bind("<Configure>", lambda e: self.redraw())
@@ -1680,7 +1681,7 @@ class MenuTree(tk.Canvas):
         if self.form and not self.commit():
             return
         self._build_rows()
-        if event.y >= self.winfo_height() - self._tail_h():
+        if event.y >= self._tail_top:
             return                                       # the fixed Exit cannot be selected
         i = self._first_row + event.y // self.ROW_H
         if i >= len(self._rows):
@@ -1706,7 +1707,7 @@ class MenuTree(tk.Canvas):
         self.end_form(destroy_only=True)
         keys = [("Icon", "icon"), ("Name", "label")] + ([("Exec", "text")] if node.kind == "app"
                                                           else [])
-        self.form = {"node": node, "new": new, "entries": {}, "keys": keys,
+        self.form = {"node": node, "new": new, "entries": {}, "keys": keys, "wins": {},
                      "snap": (dict(node.attrs), node.text)}
         for _title, key in keys:
             e = tk.Entry(self, width=1, relief="flat", bd=0, font=self._small,
@@ -1779,6 +1780,7 @@ class MenuTree(tk.Canvas):
     def end_form(self, destroy_only=False):
         f, self.form = self.form, None
         if f:
+            self.delete("win")
             for e in f["entries"].values():
                 e.destroy()
         self.app.menu_edit_btn.set_selected(False)
@@ -1799,58 +1801,71 @@ class MenuTree(tk.Canvas):
         model = app.menu_model
         app._sync_icon_paths()
         self.configure(bg=p["bg"])
-        self.delete("all")
+        # Only the rows are cleared: the entries of a form are windows that stay where they are,
+        # so typing never makes them blink.
+        self.delete("row")
         if model.root is None:
-            self.create_text(w // 2, h // 2, text="Menu file not found.\\nClick here to choose it.",
-                             fill=p["muted"], justify="center", font=app.ui_font)
+            self.create_text(w // 2, h // 2, text="Menu file not found.\nClick here to choose it.",
+                             fill=p["muted"], justify="center", font=app.ui_font, tags="row")
             return
         self._build_rows()
-        family = "Sans"
-        f_menu, f_app = (family, -13), (family, -12)
-        visible = self._visible()
-        for slot, (node, depth) in enumerate(self._rows[self._first_row:self._first_row + visible]):
+        f_menu, f_app = ("Sans", -13), ("Sans", -12)
+        shown = self._rows[self._first_row:self._first_row + self._visible()]
+        form_drawn = False
+        for slot, (node, depth) in enumerate(shown):
             y = slot * self.ROW_H
             cy = y + self.ROW_H / 2
             x0 = 6 + depth * self.INDENT
             sel = node is self.selected
             if sel:
-                self.create_rectangle(0, y, w, y + self.ROW_H, fill=p["sel_bg"], outline="")
+                self.create_rectangle(0, y, w, y + self.ROW_H, fill=p["sel_bg"], outline="",
+                                      tags="row")
             fg = p["sel_fg"] if sel else p["fg"]
             if node.kind == "sep":
-                self.create_line(x0 + 12, cy, w - 8, cy, fill=p["edge"])
+                self.create_line(x0 + 12, cy, w - 8, cy, fill=p["edge"], tags="row")
                 continue
             if node.kind == "menu":                       # arrow: right = closed, down = open
                 if node.open:
-                    self.create_polygon(x0, cy - 2, x0 + 8, cy - 2, x0 + 4, cy + 3, fill=fg, outline="")
+                    self.create_polygon(x0, cy - 2, x0 + 8, cy - 2, x0 + 4, cy + 3, fill=fg,
+                                        outline="", tags="row")
                 else:
-                    self.create_polygon(x0 + 1, cy - 4, x0 + 1, cy + 4, x0 + 6, cy, fill=fg, outline="")
+                    self.create_polygon(x0 + 1, cy - 4, x0 + 1, cy + 4, x0 + 6, cy, fill=fg,
+                                        outline="", tags="row")
             size = self.ICON_MENU if node.kind == "menu" else self.ICON_APP
             if node.icon:
                 photo = app._icon_photo(node.icon, size)
                 if photo:
-                    self.create_image(x0 + 12, cy, anchor="w", image=photo)
+                    self.create_image(x0 + 12, cy, anchor="w", image=photo, tags="row")
             tx = x0 + 12 + self.ICON_MENU + 4
             if self.form and self.form["node"] is node:
-                self._draw_form(node, x0, y, tx, w, fg)
+                self._draw_form(node, x0, y, w)
+                form_drawn = True
             else:
                 self.create_text(tx, cy, text=node.label or "(no name)", anchor="w", fill=fg,
-                                 font=f_menu if node.kind == "menu" else f_app)
-        # fixed tail: separator and Exit
+                                 font=f_menu if node.kind == "menu" else f_app, tags="row")
+        if self.form:                                      # hide the entries if their row is not visible
+            for item in self.form["wins"].values():
+                self.itemconfigure(item, state="normal" if form_drawn else "hidden")
+        # fixed tail (separator + Exit): right under the last row, at most 3 px away, or pinned
+        # to the bottom when the list is longer than the window
         tail = model.tail()
+        self._tail_top = h
         if tail:
-            y = h - self._tail_h()
+            tail_h = self._tail_h()
+            self._tail_top = min(h - tail_h, len(shown) * self.ROW_H + 3)
+            y = self._tail_top
             if any(n.kind == "sep" for n in tail):
                 light, dark = app._edges(p["bg"])
-                self.create_line(6, y + 3, w - 6, y + 3, fill=dark)
-                self.create_line(6, y + 4, w - 6, y + 4, fill=light)
+                self.create_line(6, y + 3, w - 6, y + 3, fill=dark, tags="row")
+                self.create_line(6, y + 4, w - 6, y + 4, fill=light, tags="row")
                 y += 7
             for n in tail:
                 if n.kind != "sep":
                     self.create_text(22, y + self.ROW_H / 2 + 1, text=n.label, anchor="w",
-                                     fill=p["fg"], font=f_app)
+                                     fill=p["fg"], font=f_app, tags="row")
 
-    def _draw_form(self, node, x0, y, tx, w, fg):
-        """Icon / Name / Exec entries inside the selected row."""
+    def _draw_form(self, node, x0, y, w):
+        """Icon / Name / Exec entries inside the selected row (created once, then only moved)."""
         f = self.form
         x = x0 + 12
         keys = f["keys"]
@@ -1863,13 +1878,21 @@ class MenuTree(tk.Canvas):
             widths["text"] = rest - widths["label"]
         else:
             widths["label"] = rest
+        self.create_rectangle(0, y, w, y + self.ROW_H, fill=self.app.pal["sel_bg"], outline="",
+                              tags="row")
         cy = y + self.ROW_H / 2
         for title, key in keys:
             self.create_text(x, cy, text=title, anchor="w", fill=self.app.pal["sel_fg"],
-                             font=self._small)
+                             font=self._small, tags="row")
             x += self._small.measure(title) + 3
-            self.create_window(x, y + 2, anchor="nw", window=f["entries"][key],
-                               width=widths[key], height=self.ROW_H - 4)
+            item = f["wins"].get(key)
+            if item is None:
+                f["wins"][key] = self.create_window(x, y + 2, anchor="nw", window=f["entries"][key],
+                                                    width=widths[key], height=self.ROW_H - 4,
+                                                    tags="win")
+            else:
+                self.coords(item, x, y + 2)
+                self.itemconfigure(item, width=widths[key], height=self.ROW_H - 4)
             x += widths[key] + 4
 
 
@@ -1890,6 +1913,7 @@ class App(tk.Tk):
         self._fam_cache, self._font_memo = None, {}
         self._font_cache, self._font_objs, self._img_cache = {}, {}, {}
         self._icon_paths_now = []
+        self._pv_windows, self._pv_area = [], (1, 1, 0)
         self.menu_model = MenuModel()
         self._menu_sig, self._menu_cache, self._icon_note = None, [], None
         self._icons_sig = ()
@@ -1915,6 +1939,7 @@ class App(tk.Tk):
         self._load_window_icon()
         ensure_setup()
         self._build_ui()
+        self._restore_wallpaper()
         self.restyle()           # colors of the app follow the applied theme
         self.bind("<FocusIn>", self._on_focus_in)
         self.refresh()
@@ -2305,7 +2330,8 @@ class App(tk.Tk):
         self.path_entry = tk.Entry(field.inner, textvariable=self.wp_dir, relief="flat", bd=0,
                                    highlightthickness=0, font=self.ui_font)
         self.path_entry.pack(fill="both", expand=True, padx=6)
-        self.path_entry.bind("<Return>", lambda e: self._load_wallpaper_dir(self.wp_dir.get()))
+        self.path_entry.bind("<Return>", lambda e: self._load_wallpaper_dir(self.wp_dir.get(),
+                                                                           remember=True))
         self._entries.append(self.path_entry)
         self.wp_mode_btn = ThemeButton(img, self, "Set Tiled", self._cycle_wp_mode)
         self.wp_mode_btn.pack(fill="x", pady=(14, 0))
@@ -2675,6 +2701,7 @@ class App(tk.Tk):
         self.wp_mode = keys[(keys.index(self.wp_mode) + 1) % len(keys)]
         self._update_mode_button()
         self.bg_default.set(False)
+        self._remember_wallpaper()
         self.draw()
 
     def _browse_dir(self):
@@ -2682,10 +2709,34 @@ class App(tk.Tk):
         chosen = filedialog.askdirectory(parent=self, initialdir=start if os.path.isdir(start)
                                          else HOME, title="Folder with the wallpapers")
         if chosen:
-            self._load_wallpaper_dir(chosen)
+            self._load_wallpaper_dir(chosen, remember=True)
 
-    def _load_wallpaper_dir(self, path, select=None):
-        """List the image files (png, jpg) of a folder."""
+    def _remember_wallpaper(self):
+        """Keep the wallpaper folder, file and style for the next run."""
+        cache = _load_cache()
+        cache["wallpaper"] = {"dir": self.wp_dir.get(), "file": self.wp_file or "",
+                              "mode": self.wp_mode}
+        _save_cache(cache)
+
+    def _restore_wallpaper(self):
+        """At start: show the folder chosen last time, with the list of its images."""
+        info = _load_cache().get("wallpaper") or {}
+        if info.get("mode") in dict(WALLPAPER_MODES):
+            self.wp_mode = info["mode"]
+            self._update_mode_button()
+        folder = info.get("dir") or ""
+        if not folder:
+            return
+        if os.path.isdir(os.path.expanduser(folder)):
+            self._load_wallpaper_dir(folder, select=info.get("file") or None)
+            if info.get("file") and os.path.isfile(info["file"]):
+                self.wp_file = info["file"]
+        else:
+            self.wp_dir.set(folder)                    # gone (unplugged disk?): keep the path shown
+
+    def _load_wallpaper_dir(self, path, select=None, remember=False):
+        """List the image files (png, jpg) of a folder. remember=True: it is the folder the user
+        chose, so it comes back the next time."""
         path = os.path.expanduser((path or "").strip())
         self.wp_dir.set(path)
         self.path_entry.xview_moveto(0)
@@ -2706,6 +2757,8 @@ class App(tk.Tk):
             if select and os.path.join(path, n) == select:
                 self.files_list.selection_set(i)
                 self.files_list.see(i)
+        if remember:
+            self._remember_wallpaper()
 
     def _wp_selected(self):
         sel = self.files_list.curselection()
@@ -2715,6 +2768,7 @@ class App(tk.Tk):
         if file != self.wp_file:
             self.wp_file = file
             self.bg_default.set(False)
+            self._remember_wallpaper()
             self.draw()
 
     def _edit_theme_file(self, transform):
@@ -2969,6 +3023,7 @@ class App(tk.Tk):
         raw = self.theme or {}
         if not raw or raw.get("error"):
             return
+        self._pv_windows = []
         col = raw["colors"]
         memo = {}
 
@@ -3146,7 +3201,7 @@ class App(tk.Tk):
         if not raw:
             return
         self._icon_paths_now = paths
-        if self.section == "menu":
+        if self.section == "menu" and not self.menu_tree.form:
             self.menu_tree.redraw()               # the icons of the list follow the icon set
         if self.section == "background":
             self.draw_background_preview(w, h)
@@ -3238,9 +3293,12 @@ class App(tk.Tk):
             c.create_text(x + bw + 10, y + bw + th + 18, text="Window content",
                           anchor="w", fill="#9a9a9a", font=F(9))
 
+        self._pv_windows, self._pv_area = [], (w, max(1, H), ay1)
+
         def window(x, y, ww, hh, active, label):
             pre = "act" if active else "inact"
             x, y, ww, hh = int(x), int(y), int(ww), int(hh)
+            self._pv_windows.append((x, y, ww, hh, active))
             if raw["win_deco"] == "motif":
                 motif_window(x, y, ww, hh, pre, label)
             else:
@@ -3452,7 +3510,7 @@ class App(tk.Tk):
             if kind == "swallow":
                 return min(it["w"], 40) + 2
             if kind == "dock":
-                return max(24, min(it.get("w", 64), tray_h * 3))
+                return tray_h          # JWM fills it with the tray icons: room for one icon
             if kind == "clock":
                 return 14 + self._font_obj(clock_spec).measure(self._clock_text(it["format"]))
             if kind == "button":
@@ -3499,12 +3557,19 @@ class App(tk.Tk):
             elif kind == "pager":
                 pager_font = self._font_tuple(fonts.get("pager"))
                 for i in range(ndesk):
-                    x0, act = x + i * cell, i == 1       # like the real tray: 2nd desktop active
+                    x0, act = x + i * cell, i == 0       # the first desktop is the active one
                     left = x0 + 1 if (tmotif and i) else x0
                     self._fill(left, y1, x0 + cell, y2, S("pager_act_bg") if act else S("pager_bg"))
-                    if act:  # thumbnail of the active window on the active desktop
-                        c.create_rectangle(x0 + 4, y1 + 6, x0 + 26, y2 - 4,
-                                           fill=C("pager_act_fg"), outline=C("pager_outline"))
+                    if act:  # the windows of the desktop, small, at their real relative positions
+                        aw, ah, ay = self._pv_area
+                        for wx, wy, ww, hh, active in self._pv_windows:
+                            tx1 = x0 + 2 + wx / float(aw) * (cell - 4)
+                            tx2 = x0 + 2 + (wx + ww) / float(aw) * (cell - 4)
+                            ty1 = y1 + 2 + (wy - ay) / float(ah) * (y2 - y1 - 4)
+                            ty2 = y1 + 2 + (wy + hh - ay) / float(ah) * (y2 - y1 - 4)
+                            c.create_rectangle(tx1, ty1, max(tx2, tx1 + 4), max(ty2, ty1 + 4),
+                                               fill=C("pager_act_fg" if active else "pager_fg"),
+                                               outline=C("pager_outline"))
                     elif it.get("labeled"):
                         c.create_text(x0 + cell / 2, mid, text=str(i + 1),
                                       fill=C("pager_text"), font=pager_font)
